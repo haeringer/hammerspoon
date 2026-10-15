@@ -1,0 +1,299 @@
+-- Window layout keeper (replacement for "Stay").
+-- Keeps one layout per display configuration and restores it once the
+-- displays have settled after a disconnect, reconnect or display wake.
+
+local log = hs.logger.new("layout", "info")
+hs.window.animationDuration = 0
+
+local cfg = {
+  snapshotInterval = 5,        -- seconds between layout snapshots
+  settleInterval   = 0.5,      -- seconds between display readings
+  settleChecks     = 2,        -- identical readings in a row before restoring
+  settleTimeout    = 90,       -- restore anyway after this many seconds
+  repassDelays     = { 1.5, 4, 8 }, -- re-apply: macOS reports dock/menu bar insets late
+  tolerance        = 12,       -- px, frame comparison tolerance
+  dockHiddenInset  = 4,        -- px macOS keeps at the dock edge when the dock auto-hides
+  forgetAfter      = 86400,    -- drop entries of windows not seen for a day
+}
+
+local layouts = hs.settings.get("layout.layouts") or {}
+local frozen = false           -- no snapshots while displays are changing
+local generation = 0           -- invalidates timers of an earlier restore cycle
+local settleTimer
+
+-- After a display change, a window's saved entry is only overwritten once the
+-- window has been put back. Windows on other Spaces are invisible until the
+-- user switches there, and a failed move must not replace the good layout.
+local restoreActive = false
+local restored = {}            -- window id -> true once back in place
+local failing = {}             -- window id -> time of first failed restore
+local giveUpAfter = 120        -- seconds until a failing window is accepted as is
+
+local logFile = os.getenv("HOME") .. "/.hammerspoon/layout.log"
+local function note(msg)
+  log.i(msg)
+  local f = io.open(logFile, "a")
+  if f then
+    f:write(os.date("%Y-%m-%d %H:%M:%S "), msg, "\n")
+    f:close()
+  end
+end
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+
+local function screensByUUID()
+  local map = {}
+  for _, s in ipairs(hs.screen.allScreens()) do map[s:getUUID()] = s end
+  return map
+end
+
+local function screenSig()
+  local ids = {}
+  for _, s in ipairs(hs.screen.allScreens()) do ids[#ids + 1] = s:getUUID() end
+  table.sort(ids)
+  return table.concat(ids, "|")
+end
+
+-- Includes geometry, so a display that comes back at a temporary resolution
+-- is not considered settled yet.
+local function screenReading()
+  local parts = {}
+  for _, s in ipairs(hs.screen.allScreens()) do
+    local f = s:fullFrame()
+    parts[#parts + 1] = string.format("%s@%d,%d,%dx%d", s:getUUID(), f.x, f.y, f.w, f.h)
+  end
+  table.sort(parts)
+  return table.concat(parts, "|")
+end
+
+local dock = { autohide = false, orientation = "bottom", checked = 0 }
+
+local function refreshDock(force)
+  if not force and os.time() - dock.checked < 60 then return end
+  local a = hs.execute("defaults read com.apple.dock autohide 2>/dev/null") or ""
+  local o = hs.execute("defaults read com.apple.dock orientation 2>/dev/null") or ""
+  dock.autohide = a:match("^%s*1") ~= nil
+  dock.orientation = o:match("(%a+)") or "bottom"
+  dock.checked = os.time()
+end
+
+-- Area a maximized window should fill. With an auto-hiding dock, a dock-sized
+-- gap reported by macOS is stale (right after a reconnect) and gets clamped.
+local function usableFrame(screen)
+  local ff, f = screen:fullFrame(), screen:frame()
+  local left   = f.x - ff.x
+  local top    = f.y - ff.y
+  local right  = (ff.x + ff.w) - (f.x + f.w)
+  local bottom = (ff.y + ff.h) - (f.y + f.h)
+  if dock.autohide then
+    local cap = cfg.dockHiddenInset
+    if dock.orientation == "left" then left = math.min(left, cap)
+    elseif dock.orientation == "right" then right = math.min(right, cap)
+    else bottom = math.min(bottom, cap) end
+  end
+  return hs.geometry.rect(ff.x + left, ff.y + top, ff.w - left - right, ff.h - top - bottom)
+end
+
+local function near(a, b)
+  local t = cfg.tolerance
+  return math.abs(a.x - b.x) <= t and math.abs(a.y - b.y) <= t
+     and math.abs(a.w - b.w) <= t and math.abs(a.h - b.h) <= t
+end
+
+local function isMaximized(frame, screen)
+  return near(frame, usableFrame(screen)) or near(frame, screen:frame())
+end
+
+local function eligible(w)
+  return w:isStandard() and not w:isFullScreen() and not w:isMinimized()
+end
+
+---------------------------------------------------------------------------
+-- Snapshot
+---------------------------------------------------------------------------
+
+local applyLayout              -- defined below, snapshot retries pending windows
+
+local function snapshot(force)
+  if frozen then return end
+  refreshDock(false)
+  local sig = screenSig()
+  if restoreActive and not force then applyLayout(sig, true) end
+  local entries = layouts[sig] or {}
+  local now = os.time()
+
+  for _, w in ipairs(hs.window.allWindows()) do
+    local s = w:screen()
+    local id = tostring(w:id())
+    local protected = restoreActive and not force and entries[id] and not restored[id]
+    if s and eligible(w) and not protected then
+      local f, ff = w:frame(), s:fullFrame()
+      local app = w:application()
+      entries[id] = {
+        app    = app and app:name() or "?",
+        screen = s:getUUID(),
+        max    = isMaximized(f, s),
+        rel    = { x = (f.x - ff.x) / ff.w, y = (f.y - ff.y) / ff.h,
+                   w = f.w / ff.w,          h = f.h / ff.h },
+        seen   = now,
+      }
+    end
+  end
+
+  -- Windows on other Spaces are not listed, so entries expire instead of
+  -- being removed as soon as a window is not visible.
+  for id, e in pairs(entries) do
+    if now - (e.seen or 0) > cfg.forgetAfter then entries[id] = nil end
+  end
+
+  layouts[sig] = entries
+  hs.settings.set("layout.layouts", layouts)
+end
+
+---------------------------------------------------------------------------
+-- Restore
+---------------------------------------------------------------------------
+
+-- pendingOnly: touch only windows not yet back in place since the last
+-- display change (windows on a Space visited for the first time, retries).
+applyLayout = function(sig, pendingOnly)
+  local entries = layouts[sig]
+  if not entries then return 0 end
+  refreshDock(not pendingOnly)
+  local screens = screensByUUID()
+  local moved, now = 0, os.time()
+
+  for _, w in ipairs(hs.window.allWindows()) do
+    local id = tostring(w:id())
+    local e = entries[id]
+    local s = e and screens[e.screen]
+    if s and eligible(w) and not (pendingOnly and restored[id]) then
+      local target
+      if e.max then
+        target = usableFrame(s)
+      else
+        local ff = s:fullFrame()
+        target = hs.geometry.rect(ff.x + e.rel.x * ff.w, ff.y + e.rel.y * ff.h,
+                                  e.rel.w * ff.w, e.rel.h * ff.h)
+      end
+      if not near(w:frame(), target) then
+        -- setFrame alone often resizes a window but leaves it on the wrong
+        -- display, so move it across first.
+        local cur = w:screen()
+        if not cur or cur:getUUID() ~= e.screen then
+          w:moveToScreen(s, true, true, 0)
+        end
+        w:setFrame(target)
+        -- Second call: the size is often clamped to the previous screen first.
+        if not near(w:frame(), target) then w:setFrame(target) end
+        moved = moved + 1
+      end
+
+      if near(w:frame(), target) then
+        restored[id], failing[id] = true, nil
+      else
+        failing[id] = failing[id] or now
+        if now - failing[id] > giveUpAfter then
+          restored[id], failing[id] = true, nil
+          note(string.format("gave up on %s window %s", e.app, id))
+        end
+      end
+    end
+  end
+  return moved
+end
+
+local function restoreCycle(sig, gen)
+  local moved = applyLayout(sig)
+  note(string.format("restored %d window(s) for %s", moved, sig))
+
+  for _, d in ipairs(cfg.repassDelays) do
+    hs.timer.doAfter(d, function()
+      if gen == generation and screenSig() == sig then applyLayout(sig) end
+    end)
+  end
+
+  hs.timer.doAfter(cfg.repassDelays[#cfg.repassDelays] + 2, function()
+    if gen == generation then
+      frozen = false
+      snapshot()
+    end
+  end)
+end
+
+local function waitForStableScreens(reason)
+  frozen = true
+  generation = generation + 1
+  local gen = generation
+  local count, last, start = 0, nil, os.time()
+  restoreActive, restored, failing = true, {}, {}
+  note("display change (" .. reason .. "), waiting for displays to settle")
+
+  if settleTimer then settleTimer:stop() end
+  settleTimer = hs.timer.doEvery(cfg.settleInterval, function()
+    if gen ~= generation then return end
+    local reading = screenReading()
+    if reading == last then count = count + 1 else count, last = 0, reading end
+
+    if count >= cfg.settleChecks or os.time() - start > cfg.settleTimeout then
+      settleTimer:stop()
+      settleTimer = nil
+      restoreCycle(screenSig(), gen)
+    end
+  end)
+end
+
+local function freeze(reason)
+  frozen = true
+  generation = generation + 1
+  if settleTimer then settleTimer:stop(); settleTimer = nil end
+  log.i("snapshots paused (" .. reason .. ")")
+end
+
+-- Restore windows on a Space the moment the user switches to it.
+LayoutSpaceWatcher = hs.spaces.watcher.new(function()
+  if restoreActive and not frozen then
+    hs.timer.doAfter(0.2, function()
+      if not frozen then applyLayout(screenSig(), true) end
+    end)
+  end
+end):start()
+
+---------------------------------------------------------------------------
+-- Watchers (globals, so they are not garbage collected)
+---------------------------------------------------------------------------
+
+LayoutScreenWatcher = hs.screen.watcher.new(function()
+  waitForStableScreens("screen watcher")
+end):start()
+
+local cw = hs.caffeinate.watcher
+LayoutPowerWatcher = cw.new(function(event)
+  if event == cw.screensDidSleep or event == cw.systemWillSleep then
+    freeze("display sleep")
+  elseif event == cw.screensDidWake or event == cw.systemDidWake
+      or event == cw.screensDidUnlock then
+    waitForStableScreens("wake")
+  end
+end):start()
+
+LayoutSnapshotTimer = hs.timer.doEvery(cfg.snapshotInterval, snapshot)
+
+-- Manual fallback: save / restore the layout for the current display setup.
+-- Arrow keys sit at the same place on every keyboard layout.
+hs.hotkey.bind({ "shift", "alt", "cmd" }, "up", function()
+  frozen = false
+  snapshot(true)
+  hs.alert.show("Fensterlayout gespeichert")
+end)
+
+hs.hotkey.bind({ "shift", "alt", "cmd" }, "down", function()
+  local n = applyLayout(screenSig())
+  hs.alert.show(string.format("Fensterlayout wiederhergestellt (%d)", n))
+end)
+
+refreshDock(true)
+snapshot()
+hs.alert.show("Fensterlayout-Watcher aktiv")
