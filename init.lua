@@ -13,7 +13,7 @@ local cfg = {
   repassDelays     = { 1.5, 4, 8 }, -- re-apply: macOS reports dock/menu bar insets late
   tolerance        = 12,       -- px, frame comparison tolerance
   dockHiddenInset  = 4,        -- px macOS keeps at the dock edge when the dock auto-hides
-  forgetAfter      = 86400,    -- drop entries of windows not seen for a day
+  forgetAfter      = 30 * 86400, -- drop entries of windows not seen for 30 days
 }
 
 local layouts = hs.settings.get("layout.layouts") or {}
@@ -25,6 +25,7 @@ local settleTimer
 -- window has been put back. Windows on other Spaces are invisible until the
 -- user switches there, and a failed move must not replace the good layout.
 local restoreActive = false
+local restoreStart = 0         -- time of the last display change
 local restored = {}            -- window id -> true once back in place
 local failing = {}             -- window id -> time of first failed restore
 local giveUpAfter = 120        -- seconds until a failing window is accepted as is
@@ -114,25 +115,117 @@ end
 -- Snapshot
 ---------------------------------------------------------------------------
 
+local function targetFrame(e, s)
+  if e.max then return usableFrame(s) end
+  local ff = s:fullFrame()
+  return hs.geometry.rect(ff.x + e.rel.x * ff.w, ff.y + e.rel.y * ff.h,
+                          e.rel.w * ff.w, e.rel.h * ff.h)
+end
+
+---------------------------------------------------------------------------
+-- Windows of restarted apps
+---------------------------------------------------------------------------
+-- A restarted app gets new window ids. Entries of quit apps are kept as
+-- "dead". When an unknown window opens exactly where a dead window of the
+-- same app sat in the current layout, it takes over that window's entries
+-- in all layouts. Ambiguous matches are skipped, never guessed.
+
+local function markDead()
+  local pids, names = {}, {}
+  for _, a in ipairs(hs.application.runningApplications()) do
+    pids[a:pid()] = true
+    local n = a:name()
+    if n then names[n] = true end
+  end
+  for _, entries in pairs(layouts) do
+    for _, e in pairs(entries) do
+      if not e.dead then
+        if e.pid then e.dead = not pids[e.pid] or nil
+        else e.dead = not names[e.app] or nil end
+      end
+    end
+  end
+end
+
+-- After a reboot every saved window id is stale and may be reused.
+do
+  local out = hs.execute("sysctl -n kern.boottime") or ""
+  local boot = out:match("sec = (%d+)")
+  local last = hs.settings.get("layout.boot")
+  if boot and last and last ~= boot then
+    for _, entries in pairs(layouts) do
+      for _, e in pairs(entries) do e.dead = true end
+    end
+  end
+  if boot then hs.settings.set("layout.boot", boot) end
+end
+
+local function adopt(w, s, id, entries)
+  for _, ents in pairs(layouts) do
+    if ents[id] and not ents[id].dead then return end
+  end
+  local app = w:application()
+  if not app then return end
+  local name, title, uuid, f = app:name(), w:title(), s:getUUID(), w:frame()
+
+  local cands = {}
+  for oid, e in pairs(entries) do
+    if e.dead and oid ~= id and e.app == name and e.screen == uuid
+        and near(f, targetFrame(e, s)) then
+      cands[#cands + 1] = oid
+    end
+  end
+  if #cands > 1 then
+    local byTitle = {}
+    for _, oid in ipairs(cands) do
+      if entries[oid].title == title then byTitle[#byTitle + 1] = oid end
+    end
+    cands = byTitle
+  end
+  if #cands ~= 1 then return end
+
+  local oid = cands[1]
+  for _, ents in pairs(layouts) do
+    local e = ents[oid]
+    if e then
+      e.dead, e.pid = nil, app:pid()
+      ents[id], ents[oid] = e, nil
+    end
+  end
+  note(string.format("%s window %s continues as %s", name, oid, id))
+end
+
+---------------------------------------------------------------------------
+-- Snapshot
+---------------------------------------------------------------------------
+
 local applyLayout              -- defined below, snapshot retries pending windows
 
 local function snapshot(force)
   if frozen then return end
   refreshDock(false)
   local sig = screenSig()
+  markDead()
   if restoreActive and not force then applyLayout(sig, true) end
   local entries = layouts[sig] or {}
+  layouts[sig] = entries
   local now = os.time()
 
   for _, w in ipairs(hs.window.allWindows()) do
     local s = w:screen()
     local id = tostring(w:id())
-    local protected = restoreActive and not force and entries[id] and not restored[id]
+    if s and eligible(w) and (not entries[id] or entries[id].dead) then
+      adopt(w, s, id, entries)
+    end
+    local live = entries[id] and not entries[id].dead
+    local protected = restoreActive and not force and live and not restored[id]
     if s and eligible(w) and not protected then
       local f, ff = w:frame(), s:fullFrame()
       local app = w:application()
       entries[id] = {
         app    = app and app:name() or "?",
+        pid    = app and app:pid(),
+        title  = w:title(),
         screen = s:getUUID(),
         max    = isMaximized(f, s),
         rel    = { x = (f.x - ff.x) / ff.w, y = (f.y - ff.y) / ff.h,
@@ -143,9 +236,12 @@ local function snapshot(force)
   end
 
   -- Windows on other Spaces are not listed, so entries expire instead of
-  -- being removed as soon as a window is not visible.
-  for id, e in pairs(entries) do
-    if now - (e.seen or 0) > cfg.forgetAfter then entries[id] = nil end
+  -- being removed as soon as a window is not visible. Not right after a
+  -- display change, where the saved layout is still needed.
+  if not restoreActive or now - restoreStart > 3600 then
+    for id, e in pairs(entries) do
+      if now - (e.seen or 0) > cfg.forgetAfter then entries[id] = nil end
+    end
   end
 
   layouts[sig] = entries
@@ -169,15 +265,8 @@ applyLayout = function(sig, pendingOnly)
     local id = tostring(w:id())
     local e = entries[id]
     local s = e and screens[e.screen]
-    if s and eligible(w) and not (pendingOnly and restored[id]) then
-      local target
-      if e.max then
-        target = usableFrame(s)
-      else
-        local ff = s:fullFrame()
-        target = hs.geometry.rect(ff.x + e.rel.x * ff.w, ff.y + e.rel.y * ff.h,
-                                  e.rel.w * ff.w, e.rel.h * ff.h)
-      end
+    if s and not e.dead and eligible(w) and not (pendingOnly and restored[id]) then
+      local target = targetFrame(e, s)
       if not near(w:frame(), target) then
         -- setFrame alone often resizes a window but leaves it on the wrong
         -- display, so move it across first.
@@ -229,6 +318,7 @@ local function waitForStableScreens(reason)
   local gen = generation
   local count, last, start = 0, nil, os.time()
   restoreActive, restored, failing = true, {}, {}
+  restoreStart = os.time()
   note("display change (" .. reason .. "), waiting for displays to settle")
 
   if settleTimer then settleTimer:stop() end
