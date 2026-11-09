@@ -40,6 +40,19 @@ local function note(msg)
   end
 end
 
+-- One-shot timers must stay referenced, otherwise the garbage collector
+-- may stop them before they fire.
+local pendingTimers = {} -- luacheck: ignore (only holds references)
+local function after(delay, fn)
+  local t
+  t = hs.timer.doAfter(delay, function()
+    pendingTimers[t] = nil
+    fn()
+  end)
+  pendingTimers[t] = true
+  return t
+end
+
 ---------------------------------------------------------------------------
 -- Helpers
 ---------------------------------------------------------------------------
@@ -299,14 +312,15 @@ local function restoreCycle(sig, gen)
   note(string.format("restored %d window(s) for %s", moved, sig))
 
   for _, d in ipairs(cfg.repassDelays) do
-    hs.timer.doAfter(d, function()
+    after(d, function()
       if gen == generation and screenSig() == sig then applyLayout(sig) end
     end)
   end
 
-  hs.timer.doAfter(cfg.repassDelays[#cfg.repassDelays] + 2, function()
+  after(cfg.repassDelays[#cfg.repassDelays] + 2, function()
     if gen == generation then
       frozen = false
+      note("snapshots resumed")
       snapshot()
     end
   end)
@@ -339,13 +353,13 @@ local function freeze(reason)
   frozen = true
   generation = generation + 1
   if settleTimer then settleTimer:stop(); settleTimer = nil end
-  log.i("snapshots paused (" .. reason .. ")")
+  note("snapshots paused (" .. reason .. ")")
 end
 
 -- Restore windows on a Space the moment the user switches to it.
 LayoutSpaceWatcher = hs.spaces.watcher.new(function()
   if restoreActive and not frozen then
-    hs.timer.doAfter(0.2, function()
+    after(0.2, function()
       if not frozen then applyLayout(screenSig(), true) end
     end)
   end
@@ -376,11 +390,13 @@ LayoutSnapshotTimer = hs.timer.doEvery(cfg.snapshotInterval, snapshot)
 hs.hotkey.bind({ "shift", "alt", "cmd" }, "up", function()
   frozen = false
   snapshot(true)
+  note("manual save for " .. screenSig())
   hs.alert.show("Fensterlayout gespeichert")
 end)
 
 hs.hotkey.bind({ "shift", "alt", "cmd" }, "down", function()
   local n = applyLayout(screenSig())
+  note(string.format("manual restore: %d window(s) for %s", n, screenSig()))
   hs.alert.show(string.format("Fensterlayout wiederhergestellt (%d)", n))
 end)
 
