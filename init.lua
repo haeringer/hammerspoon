@@ -14,6 +14,7 @@ local cfg = {
   tolerance        = 12,       -- px, frame comparison tolerance
   dockHiddenInset  = 4,        -- px macOS keeps at the dock edge when the dock auto-hides
   forgetAfter      = 30 * 86400, -- drop entries of windows not seen for 30 days
+  guardTime        = 60,       -- seconds after a window is back in place in which drift is undone
 }
 
 local layouts = hs.settings.get("layout.layouts") or {}
@@ -26,9 +27,16 @@ local settleTimer
 -- user switches there, and a failed move must not replace the good layout.
 local restoreActive = false
 local restoreStart = 0         -- time of the last display change
-local restored = {}            -- window id -> true once back in place
+local restored = {}            -- window id -> time it was first back in place
 local failing = {}             -- window id -> time of first failed restore
 local giveUpAfter = 120        -- seconds until a failing window is accepted as is
+-- macOS moves windows of a Space again a few seconds after that Space becomes
+-- visible, and some apps (e.g. iTerm2) resize after a display change. For
+-- cfg.guardTime after a window was first back in place, it is put back on
+-- every snapshot tick and its entry is not overwritten.
+local function guarded(id, now)
+  return restored[id] ~= nil and now - restored[id] < cfg.guardTime
+end
 
 local logFile = os.getenv("HOME") .. "/.hammerspoon/layout.log"
 local function note(msg)
@@ -219,19 +227,23 @@ local function snapshot(force)
   refreshDock(false)
   local sig = screenSig()
   markDead()
+  local now = os.time()
   if restoreActive and not force then applyLayout(sig, true) end
   local entries = layouts[sig] or {}
   layouts[sig] = entries
-  local now = os.time()
 
   for _, w in ipairs(hs.window.allWindows()) do
     local s = w:screen()
     local id = tostring(w:id())
     if s and eligible(w) and (not entries[id] or entries[id].dead) then
       adopt(w, s, id, entries)
+      -- A window opened after the display change stays where it opened and
+      -- is never pulled back, so the user can move or resize it freely.
+      if restoreActive then restored[id] = restored[id] or 0 end
     end
     local live = entries[id] and not entries[id].dead
-    local protected = restoreActive and not force and live and not restored[id]
+    local protected = restoreActive and not force and live
+                      and (not restored[id] or guarded(id, now))
     if s and eligible(w) and not protected then
       local f, ff = w:frame(), s:fullFrame()
       local app = w:application()
@@ -278,12 +290,18 @@ applyLayout = function(sig, pendingOnly)
     local id = tostring(w:id())
     local e = entries[id]
     local s = e and screens[e.screen]
-    if s and not e.dead and eligible(w) and not (pendingOnly and restored[id]) then
+    local skip = pendingOnly and restored[id] and not guarded(id, now)
+    if s and not e.dead and eligible(w) and not skip then
       local target = targetFrame(e, s)
       if not near(w:frame(), target) then
+        local cur = w:screen()
+        local f = w:frame()
+        note(string.format("%s %s %s: %s %dx%d -> %s%s",
+          restored[id] and "drift" or "move", e.app, id,
+          cur and cur:getUUID():sub(1, 4) or "?", f.w, f.h,
+          e.screen:sub(1, 4), e.max and " max" or ""))
         -- setFrame alone often resizes a window but leaves it on the wrong
         -- display, so move it across first.
-        local cur = w:screen()
         if not cur or cur:getUUID() ~= e.screen then
           w:moveToScreen(s, true, true, 0)
         end
@@ -294,11 +312,11 @@ applyLayout = function(sig, pendingOnly)
       end
 
       if near(w:frame(), target) then
-        restored[id], failing[id] = true, nil
+        restored[id], failing[id] = restored[id] or now, nil
       else
         failing[id] = failing[id] or now
         if now - failing[id] > giveUpAfter then
-          restored[id], failing[id] = true, nil
+          restored[id], failing[id] = now - cfg.guardTime, nil
           note(string.format("gave up on %s window %s", e.app, id))
         end
       end
@@ -326,6 +344,12 @@ local function restoreCycle(sig, gen)
   end)
 end
 
+local function screenLocked()
+  local p = hs.caffeinate.sessionProperties()
+  local v = p and p.CGSSessionScreenIsLocked
+  return v == true or v == 1
+end
+
 local function waitForStableScreens(reason)
   frozen = true
   generation = generation + 1
@@ -338,6 +362,9 @@ local function waitForStableScreens(reason)
   if settleTimer then settleTimer:stop() end
   settleTimer = hs.timer.doEvery(cfg.settleInterval, function()
     if gen ~= generation then return end
+    -- While the screen is locked, window frames are unreliable. The unlock
+    -- event starts a new cycle.
+    if screenLocked() then start = os.time(); return end
     local reading = screenReading()
     if reading == last then count = count + 1 else count, last = 0, reading end
 
@@ -377,6 +404,8 @@ local cw = hs.caffeinate.watcher
 LayoutPowerWatcher = cw.new(function(event)
   if event == cw.screensDidSleep or event == cw.systemWillSleep then
     freeze("display sleep")
+  elseif event == cw.screensDidLock then
+    freeze("screen locked")
   elseif event == cw.screensDidWake or event == cw.systemDidWake
       or event == cw.screensDidUnlock then
     waitForStableScreens("wake")
