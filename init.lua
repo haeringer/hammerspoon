@@ -15,9 +15,13 @@ local cfg = {
   dockHiddenInset  = 4,        -- px macOS keeps at the dock edge when the dock auto-hides
   forgetAfter      = 30 * 86400, -- drop entries of windows not seen for 30 days
   guardTime        = 60,       -- seconds after a window is back in place in which drift is undone
+  persistEvery     = 3600,     -- seconds between writes when only "seen" times and titles changed
+  logMaxBytes      = 1024 * 1024, -- rotate layout.log beyond this size, keeping one old copy
 }
 
 local layouts = hs.settings.get("layout.layouts") or {}
+local dirty = false            -- layouts changed since the last write
+local lastSave = 0
 local frozen = false           -- no snapshots while displays are changing
 local generation = 0           -- invalidates timers of an earlier restore cycle
 local settleTimer
@@ -44,7 +48,9 @@ local function note(msg)
   local f = io.open(logFile, "a")
   if f then
     f:write(os.date("%Y-%m-%d %H:%M:%S "), msg, "\n")
+    local size = f:seek("end")
     f:close()
+    if size and size > cfg.logMaxBytes then os.rename(logFile, logFile .. ".1") end
   end
 end
 
@@ -60,6 +66,17 @@ local function after(delay, fn)
   pendingTimers[t] = true
   return t
 end
+
+-- Real changes are written at once. "seen" times and titles change on every
+-- snapshot and are written at most every cfg.persistEvery seconds.
+local function persist(force)
+  local now = os.time()
+  if force or dirty or now - lastSave >= cfg.persistEvery then
+    hs.settings.set("layout.layouts", layouts)
+    dirty, lastSave = false, now
+  end
+end
+hs.shutdownCallback = function() persist(true) end
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -84,7 +101,7 @@ local function screenReading()
   local parts = {}
   for _, s in ipairs(hs.screen.allScreens()) do
     local f = s:fullFrame()
-    parts[#parts + 1] = string.format("%s@%d,%d,%dx%d", s:getUUID(), f.x, f.y, f.w, f.h)
+    parts[#parts + 1] = string.format("%s@%.1f,%.1f,%.1fx%.1f", s:getUUID(), f.x, f.y, f.w, f.h)
   end
   table.sort(parts)
   return table.concat(parts, "|")
@@ -133,7 +150,7 @@ local function eligible(w)
 end
 
 ---------------------------------------------------------------------------
--- Snapshot
+-- Target frames
 ---------------------------------------------------------------------------
 
 local function targetFrame(e, s)
@@ -158,11 +175,13 @@ local function markDead()
     local n = a:name()
     if n then names[n] = true end
   end
+  local now = os.time()
   for _, entries in pairs(layouts) do
     for _, e in pairs(entries) do
       if not e.dead then
-        if e.pid then e.dead = not pids[e.pid] or nil
-        else e.dead = not names[e.app] or nil end
+        local gone
+        if e.pid then gone = not pids[e.pid] else gone = not names[e.app] end
+        if gone then e.dead, e.died, dirty = true, now, true end
       end
     end
   end
@@ -174,9 +193,11 @@ do
   local boot = out:match("sec = (%d+)")
   local last = hs.settings.get("layout.boot")
   if boot and last and last ~= boot then
+    local now = os.time()
     for _, entries in pairs(layouts) do
-      for _, e in pairs(entries) do e.dead = true end
+      for _, e in pairs(entries) do e.dead, e.died = true, e.died or now end
     end
+    dirty = true
   end
   if boot then hs.settings.set("layout.boot", boot) end
 end
@@ -209,10 +230,11 @@ local function adopt(w, s, id, entries)
   for _, ents in pairs(layouts) do
     local e = ents[oid]
     if e then
-      e.dead, e.pid = nil, app:pid()
+      e.dead, e.died, e.pid = nil, nil, app:pid()
       ents[id], ents[oid] = e, nil
     end
   end
+  dirty = true
   note(string.format("%s window %s continues as %s", name, oid, id))
 end
 
@@ -228,11 +250,12 @@ local function snapshot(force)
   local sig = screenSig()
   markDead()
   local now = os.time()
-  if restoreActive and not force then applyLayout(sig, true) end
+  local windows = hs.window.allWindows()
+  if restoreActive and not force then applyLayout(sig, true, windows) end
   local entries = layouts[sig] or {}
   layouts[sig] = entries
 
-  for _, w in ipairs(hs.window.allWindows()) do
+  for _, w in ipairs(windows) do
     local s = w:screen()
     local id = tostring(w:id())
     if s and eligible(w) and (not entries[id] or entries[id].dead) then
@@ -247,7 +270,8 @@ local function snapshot(force)
     if s and eligible(w) and not protected then
       local f, ff = w:frame(), s:fullFrame()
       local app = w:application()
-      entries[id] = {
+      local old = entries[id]
+      local e = {
         app    = app and app:name() or "?",
         pid    = app and app:pid(),
         title  = w:title(),
@@ -257,6 +281,12 @@ local function snapshot(force)
                    w = f.w / ff.w,          h = f.h / ff.h },
         seen   = now,
       }
+      if not old or old.dead or old.app ~= e.app or old.screen ~= e.screen
+          or (old.max or false) ~= e.max
+          or (not e.max and not near(f, targetFrame(old, s))) then
+        dirty = true
+      end
+      entries[id] = e
     end
   end
 
@@ -265,12 +295,24 @@ local function snapshot(force)
   -- display change, where the saved layout is still needed.
   if not restoreActive or now - restoreStart > 3600 then
     for id, e in pairs(entries) do
-      if now - (e.seen or 0) > cfg.forgetAfter then entries[id] = nil end
+      if now - (e.seen or 0) > cfg.forgetAfter then entries[id], dirty = nil, true end
     end
   end
 
-  layouts[sig] = entries
-  hs.settings.set("layout.layouts", layouts)
+  -- Other layouts keep entries of open windows however old, for when their
+  -- displays return, and drop entries of windows gone for cfg.forgetAfter.
+  for lsig, ents in pairs(layouts) do
+    if lsig ~= sig then
+      for id, e in pairs(ents) do
+        if e.dead and now - (e.died or e.seen or 0) > cfg.forgetAfter then
+          ents[id], dirty = nil, true
+        end
+      end
+      if next(ents) == nil then layouts[lsig], dirty = nil, true end
+    end
+  end
+
+  persist(force)
 end
 
 ---------------------------------------------------------------------------
@@ -279,14 +321,15 @@ end
 
 -- pendingOnly: touch only windows not yet back in place since the last
 -- display change (windows on a Space visited for the first time, retries).
-applyLayout = function(sig, pendingOnly)
+-- windows: optional result of hs.window.allWindows() from the same pass.
+applyLayout = function(sig, pendingOnly, windows)
   local entries = layouts[sig]
   if not entries then return 0 end
   refreshDock(not pendingOnly)
   local screens = screensByUUID()
   local moved, now = 0, os.time()
 
-  for _, w in ipairs(hs.window.allWindows()) do
+  for _, w in ipairs(windows or hs.window.allWindows()) do
     local id = tostring(w:id())
     local e = entries[id]
     local s = e and screens[e.screen]
@@ -296,7 +339,7 @@ applyLayout = function(sig, pendingOnly)
       if not near(w:frame(), target) then
         local cur = w:screen()
         local f = w:frame()
-        note(string.format("%s %s %s: %s %dx%d -> %s%s",
+        note(string.format("%s %s %s: %s %.0fx%.0f -> %s%s",
           restored[id] and "drift" or "move", e.app, id,
           cur and cur:getUUID():sub(1, 4) or "?", f.w, f.h,
           e.screen:sub(1, 4), e.max and " max" or ""))
@@ -386,8 +429,9 @@ end
 -- Restore windows on a Space the moment the user switches to it.
 LayoutSpaceWatcher = hs.spaces.watcher.new(function()
   if restoreActive and not frozen then
+    local gen = generation
     after(0.2, function()
-      if not frozen then applyLayout(screenSig(), true) end
+      if gen == generation and not frozen then applyLayout(screenSig(), true) end
     end)
   end
 end):start()
@@ -417,6 +461,10 @@ LayoutSnapshotTimer = hs.timer.doEvery(cfg.snapshotInterval, snapshot)
 -- Manual fallback: save / restore the layout for the current display setup.
 -- Arrow keys sit at the same place on every keyboard layout.
 hs.hotkey.bind({ "shift", "alt", "cmd" }, "up", function()
+  -- Ends a running settle or restore cycle. Windows still waiting on Spaces
+  -- not visited yet stay pending.
+  generation = generation + 1
+  if settleTimer then settleTimer:stop(); settleTimer = nil end
   frozen = false
   snapshot(true)
   note("manual save for " .. screenSig())
@@ -430,5 +478,7 @@ hs.hotkey.bind({ "shift", "alt", "cmd" }, "down", function()
 end)
 
 refreshDock(true)
-snapshot()
+-- Windows may be displaced at load time (reload, login), so restore first
+-- and save only afterwards.
+waitForStableScreens("startup")
 hs.alert.show("Fensterlayout-Watcher aktiv")
