@@ -25,6 +25,7 @@ local lastSave = 0
 local frozen = false           -- no snapshots while displays are changing
 local generation = 0           -- invalidates timers of an earlier restore cycle
 local settleTimer
+local cycleSig                 -- display set the last restore cycle ran for
 
 -- After a display change, a window's saved entry is only overwritten once the
 -- window has been put back. Windows on other Spaces are invisible until the
@@ -248,6 +249,10 @@ local function snapshot(force)
   if frozen then return end
   refreshDock(false)
   local sig = screenSig()
+  -- macOS can list a new display set and move windows before the screen
+  -- watcher fires. Until a restore cycle has run for this display set, the
+  -- window frames belong to the old set and must not be saved.
+  if not force and sig ~= cycleSig then return false end
   markDead()
   local now = os.time()
   local windows = hs.window.allWindows()
@@ -267,8 +272,10 @@ local function snapshot(force)
     local live = entries[id] and not entries[id].dead
     local protected = restoreActive and not force and live
                       and (not restored[id] or guarded(id, now))
-    if s and eligible(w) and not protected then
-      local f, ff = w:frame(), s:fullFrame()
+    -- A window larger than its display is mid-move between display sets.
+    local f, ff = w:frame(), s and s:fullFrame()
+    local fits = ff and f.w <= ff.w * 1.02 and f.h <= ff.h * 1.02
+    if s and eligible(w) and not protected and fits then
       local app = w:application()
       local old = entries[id]
       local e = {
@@ -313,6 +320,7 @@ local function snapshot(force)
   end
 
   persist(force)
+  return true
 end
 
 ---------------------------------------------------------------------------
@@ -369,6 +377,7 @@ applyLayout = function(sig, pendingOnly, windows)
 end
 
 local function restoreCycle(sig, gen)
+  cycleSig = sig
   local moved = applyLayout(sig)
   note(string.format("restored %d window(s) for %s", moved, sig))
 
@@ -431,7 +440,9 @@ LayoutSpaceWatcher = hs.spaces.watcher.new(function()
   if restoreActive and not frozen then
     local gen = generation
     after(0.2, function()
-      if gen == generation and not frozen then applyLayout(screenSig(), true) end
+      if gen == generation and not frozen and screenSig() == cycleSig then
+        applyLayout(cycleSig, true)
+      end
     end)
   end
 end):start()
@@ -456,7 +467,21 @@ LayoutPowerWatcher = cw.new(function(event)
   end
 end):start()
 
-LayoutSnapshotTimer = hs.timer.doEvery(cfg.snapshotInterval, snapshot)
+-- If the display set changed but no screen event arrived within 10 seconds,
+-- run the restore cycle anyway instead of pausing snapshots for good.
+local mismatchSince
+LayoutSnapshotTimer = hs.timer.doEvery(cfg.snapshotInterval, function()
+  if frozen then return end
+  if snapshot() == false then
+    mismatchSince = mismatchSince or os.time()
+    if os.time() - mismatchSince >= 10 then
+      mismatchSince = nil
+      waitForStableScreens("missed display change")
+    end
+  else
+    mismatchSince = nil
+  end
+end)
 
 -- Manual fallback: save / restore the layout for the current display setup.
 -- Arrow keys sit at the same place on every keyboard layout.
@@ -466,6 +491,7 @@ hs.hotkey.bind({ "shift", "alt", "cmd" }, "up", function()
   generation = generation + 1
   if settleTimer then settleTimer:stop(); settleTimer = nil end
   frozen = false
+  cycleSig = screenSig()
   snapshot(true)
   note("manual save for " .. screenSig())
   hs.alert.show("Fensterlayout gespeichert")
