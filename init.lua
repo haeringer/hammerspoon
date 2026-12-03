@@ -15,6 +15,7 @@ local cfg = {
   dockHiddenInset  = 4,        -- px macOS keeps at the dock edge when the dock auto-hides
   forgetAfter      = 30 * 86400, -- drop entries of windows not seen for 30 days
   guardTime        = 60,       -- seconds after a window is back in place in which drift is undone
+  guardWindow      = 300,      -- seconds after a display change or wake in which guarding applies
   persistEvery     = 3600,     -- seconds between writes when only "seen" times and titles changed
   logMaxBytes      = 1024 * 1024, -- rotate layout.log beyond this size, keeping one old copy
 }
@@ -38,9 +39,13 @@ local giveUpAfter = 120        -- seconds until a failing window is accepted as 
 -- macOS moves windows of a Space again a few seconds after that Space becomes
 -- visible, and some apps (e.g. iTerm2) resize after a display change. For
 -- cfg.guardTime after a window was first back in place, it is put back on
--- every snapshot tick and its entry is not overwritten.
+-- every snapshot tick and its entry is not overwritten. Only within
+-- cfg.guardWindow after the display change or wake: a window that shows up
+-- later (other Space, unminimized, unhidden) is put back once and then left
+-- alone, so the user can move it right away.
 local function guarded(id, now)
   return restored[id] ~= nil and now - restored[id] < cfg.guardTime
+     and now - restoreStart < cfg.guardWindow
 end
 
 local logFile = os.getenv("HOME") .. "/.hammerspoon/layout.log"
