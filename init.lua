@@ -22,6 +22,7 @@ local cfg = {
 
 local layouts = hs.settings.get("layout.layouts") or {}
 local dirty = false            -- layouts changed since the last write
+local staged = {}              -- window id -> change seen once, saved when seen again
 local lastSave = 0
 local frozen = false           -- no snapshots while displays are changing
 local generation = 0           -- invalidates timers of an earlier restore cycle
@@ -293,12 +294,25 @@ local function snapshot(force)
                    w = f.w / ff.w,          h = f.h / ff.h },
         seen   = now,
       }
-      if not old or old.dead or old.app ~= e.app or old.screen ~= e.screen
+      local changed = not old or old.dead or old.app ~= e.app or old.screen ~= e.screen
           or (old.max or false) ~= e.max
-          or (not e.max and not near(f, targetFrame(old, s))) then
-        dirty = true
+          or (not e.max and not near(f, targetFrame(old, s)))
+      if changed and not force then
+        -- On a disconnect macOS moves windows to the remaining display
+        -- before the screen watcher fires, while the display list is still
+        -- the old one. A change is kept only if the next snapshot sees the
+        -- same frame; any display event in between drops it.
+        local p = staged[id]
+        if p and p.sig == sig and p.e.screen == e.screen
+            and (p.e.max or false) == e.max and near(p.f, f) then
+          entries[id], staged[id], dirty = e, nil, true
+        else
+          staged[id] = { sig = sig, e = e, f = f }
+        end
+      else
+        if changed then dirty = true end
+        entries[id], staged[id] = e, nil
       end
-      entries[id] = e
     end
   end
 
@@ -412,7 +426,7 @@ local function waitForStableScreens(reason)
   generation = generation + 1
   local gen = generation
   local count, last, start = 0, nil, os.time()
-  restoreActive, restored, failing = true, {}, {}
+  restoreActive, restored, failing, staged = true, {}, {}, {}
   restoreStart = os.time()
   note("display change (" .. reason .. "), waiting for displays to settle")
 
@@ -436,6 +450,7 @@ end
 local function freeze(reason)
   frozen = true
   generation = generation + 1
+  staged = {}
   if settleTimer then settleTimer:stop(); settleTimer = nil end
   note("snapshots paused (" .. reason .. ")")
 end
