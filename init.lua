@@ -427,7 +427,9 @@ local function waitForStableScreens(reason)
   local gen = generation
   local count, last, start = 0, nil, os.time()
   restoreActive, restored, failing, staged = true, {}, {}, {}
-  restoreStart = os.time()
+  -- A config reload is no display change, so macOS does not move windows
+  -- afterwards: no guarding, the user can rearrange windows right away.
+  restoreStart = reason == "startup" and os.time() - cfg.guardWindow or os.time()
   note("display change (" .. reason .. "), waiting for displays to settle")
 
   if settleTimer then settleTimer:stop() end
