@@ -528,7 +528,7 @@ LayoutGuardTimer = hs.timer.doEvery(1, function()
   end
   if not guardBadge then
     local f = hs.screen.primaryScreen():frame()
-    local w, h = 230, 28
+    local w, h = 310, 28
     guardBadge = hs.canvas.new({ x = f.x + f.w - w - 12, y = f.y + 8, w = w, h = h })
     guardBadge:level(hs.canvas.windowLevels.overlay)
     guardBadge:behaviorAsLabels({ "canJoinAllSpaces", "stationary" })
@@ -547,7 +547,7 @@ LayoutGuardTimer = hs.timer.doEvery(1, function()
     end)
     guardBadge:show()
   end
-  guardBadge[2].text = string.format("⟲ Fensterschutz %ds · Klick beendet", left)
+  guardBadge[2].text = string.format("⟲ Window layout guard %ds · click to end", left)
 end)
 
 -- Manual fallback: save / restore the layout for the current display setup.
@@ -561,17 +561,17 @@ hs.hotkey.bind({ "shift", "alt", "cmd" }, "up", function()
   cycleSig = screenSig()
   snapshot(true)
   note("manual save for " .. screenSig())
-  hs.alert.show("Fensterlayout gespeichert")
+  hs.alert.show("Window layout saved")
 end)
 
 hs.hotkey.bind({ "shift", "alt", "cmd" }, "down", function()
   local n = applyLayout(screenSig())
   note(string.format("manual restore: %d window(s) for %s", n, screenSig()))
-  hs.alert.show(string.format("Fensterlayout wiederhergestellt (%d)", n))
+  hs.alert.show(string.format("Window layout restored (%d)", n))
 end)
 
 refreshDock(true)
 -- Windows may be displaced at load time (reload, login), so restore first
 -- and save only afterwards.
 waitForStableScreens("startup")
-hs.alert.show("Fensterlayout-Watcher aktiv")
+hs.alert.show("Window layout keeper active")
