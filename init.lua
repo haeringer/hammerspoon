@@ -505,6 +505,51 @@ LayoutSnapshotTimer = hs.timer.doEvery(cfg.snapshotInterval, function()
   end
 end)
 
+-- Floating badge while drift guarding is active: moved or resized windows
+-- jump back then. A canvas instead of a menu bar item, because menu bar items
+-- of Hammerspoon can be hidden by macOS. Clicking it ends the guard phase.
+local guardBadge
+local function guardRemaining(now)
+  local left = 0
+  for id in pairs(restored) do
+    if guarded(id, now) then
+      local r = math.min(restored[id] + cfg.guardTime, restoreStart + cfg.guardWindow) - now
+      if r > left then left = r end
+    end
+  end
+  return left
+end
+
+LayoutGuardTimer = hs.timer.doEvery(1, function()
+  local left = guardRemaining(os.time())
+  if left <= 0 then
+    if guardBadge then guardBadge:delete(); guardBadge = nil end
+    return
+  end
+  if not guardBadge then
+    local f = hs.screen.primaryScreen():frame()
+    local w, h = 230, 28
+    guardBadge = hs.canvas.new({ x = f.x + f.w - w - 12, y = f.y + 8, w = w, h = h })
+    guardBadge:level(hs.canvas.windowLevels.overlay)
+    guardBadge:behaviorAsLabels({ "canJoinAllSpaces", "stationary" })
+    guardBadge[1] = { type = "rectangle", action = "fill",
+                      fillColor = { white = 0.1, alpha = 0.8 },
+                      roundedRectRadii = { xRadius = 8, yRadius = 8 } }
+    guardBadge[2] = { type = "text", text = "",
+                      textColor = { white = 1 }, textSize = 13,
+                      textAlignment = "center",
+                      frame = { x = 0, y = 5, w = w, h = h - 5 } }
+    guardBadge:canvasMouseEvents(true, false)
+    guardBadge:mouseCallback(function()
+      restoreStart = os.time() - cfg.guardWindow
+      note("drift guarding ended manually")
+      if guardBadge then guardBadge:delete(); guardBadge = nil end
+    end)
+    guardBadge:show()
+  end
+  guardBadge[2].text = string.format("⟲ Fensterschutz %ds · Klick beendet", left)
+end)
+
 -- Manual fallback: save / restore the layout for the current display setup.
 -- Arrow keys sit at the same place on every keyboard layout.
 hs.hotkey.bind({ "shift", "alt", "cmd" }, "up", function()
